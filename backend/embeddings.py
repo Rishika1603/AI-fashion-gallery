@@ -1,26 +1,49 @@
-from transformers import CLIPProcessor, CLIPModel
-from PIL import Image
+import os
+import logging
 import torch
+from PIL import Image
 from typing import List, Union
 
 from .scoring import cosine_similarity, normalize_score
 
-import logging
+import logger
 
-logger = logging.getLogger(__name__)
+# Clothes CLIP — 1.74 GB. On Render free tier (512 MB) this fails to import,
+# so have_embeddings = False and the app falls back to keyword search.
+# MobileCLIP-S0 is a lightweight alternative (~216 MB) that fits on 512 MB,
+# enabling vector search when fashion-clip cannot.
+# Set MOBILECLIP_ENABLED=1 env var to attempt loading MobileCLIP-S0; if the
+# imports or model download fail, the app gracefully falls back to keyword search.
+_USE_MOBILECLIP = os.getenv("MOBILECLIP_ENABLED", "0").strip() in {"1", "true", "True"}
 
-# Lazy loading setup for FashionCLIP
-model_name = "patrickjohncyh/fashion-clip"
+_MODEL_NAME = "patrickjohncyh/fashion-clip"
+if _USE_MOBILECLIP:
+    _MODEL_NAME = "apple/MobileCLIP-S0"
+
 _model = None
 _processor = None
+
+try:
+    from transformers import CLIPModel, CLIPProcessor
+    _base_imports_ok = True
+except Exception as e:
+    _base_imports_ok = False
+    _base_error = str(e)
 
 def get_model_and_processor():
     global _model, _processor
     if _model is None or _processor is None:
-        logger.info(f"Lazy loading CLIP model '{model_name}'... (This may take a moment)")
-        _model = CLIPModel.from_pretrained(model_name)
-        _processor = CLIPProcessor.from_pretrained(model_name)
-        logger.info("FashionCLIP loaded successfully.")
+        if not _base_imports_ok:
+            raise ImportError(f"CLIP base imports failed: {_base_error}")
+        logger.info(f"Lazy loading CLIP model '{_MODEL_NAME}'... (This may take a moment)")
+        try:
+            _model = CLIPModel.from_pretrained(_MODEL_NAME)
+            _processor = CLIPProcessor.from_pretrained(_MODEL_NAME)
+            logger.info(f"{_MODEL_NAME} loaded successfully.")
+        except Exception as e:
+            logger.warning(f"Failed to load {_MODEL_NAME}: {e}")
+            _model = None
+            _processor = None
     return _model, _processor
 
 from starlette.concurrency import run_in_threadpool
