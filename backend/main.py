@@ -165,12 +165,14 @@ except Exception as e:
 # Chatbot — OPTIONAL / LAZY
 # Imported lazily so missing genai/pinecone/torch don't break startup.
 try:
-    from .chat_service import generate_chat_response
+    from .moa_orchestrator import run_session
     have_chat = True
 except Exception as e:
     have_chat = False
     _chat_error = str(e)
-    logger.warning(f"Chat service disabled: {e}")
+    logger.warning(f"Chat workflow disabled: {e}")
+
+CHAT_ERROR_MESSAGE = "Sorry, I'm having trouble answering right now. Please try again in a moment."
 
 
 def get_image_url(request_url, file_path):
@@ -456,21 +458,22 @@ from fastapi import Depends
 
 @app.post("/api/chat")
 async def chat_endpoint(request: ChatRequest, db: Session = Depends(get_db)):
-    if not have_chat:
-        raise HTTPException(status_code=503, detail="Chat service unavailable")
     session_id = request.session_id or str(uuid.uuid4())
     user_msg = ChatMessage(session_id=session_id, sender='user', text=request.message)
     db.add(user_msg)
     db.commit()
-    history_msgs = (
-        db.query(ChatMessage)
-        .filter(ChatMessage.session_id == session_id)
-        .order_by(ChatMessage.timestamp.asc())
-        .limit(10)
-        .all()
-    )
-    history = [{"sender": msg.sender, "text": msg.text} for msg in history_msgs]
-    response_text = await generate_chat_response(request.message, history=history)
+    # The apology is not saved, so it never becomes chat history.
+    error_reply = {"response": CHAT_ERROR_MESSAGE, "session_id": session_id}
+    if not have_chat:
+        logger.warning("Chat workflow unavailable: %s", _chat_error)
+        return error_reply
+    try:
+        # History is not passed yet; it will be added in a later step.
+        result = await run_session(request.message, session_id=session_id)
+    except Exception:
+        logger.exception("Chat workflow failed for session %s", session_id)
+        return error_reply
+    response_text = result["response"]
     bot_msg = ChatMessage(session_id=session_id, sender='bot', text=response_text)
     db.add(bot_msg)
     db.commit()

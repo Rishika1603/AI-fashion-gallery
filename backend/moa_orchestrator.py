@@ -1,4 +1,5 @@
 import ast
+import asyncio
 import os
 import logging
 import time
@@ -16,11 +17,13 @@ try:
         AppConfig,
         get_config,
     )
+    from .scoring import normalize_score
 except ImportError:  # pragma: no cover - standalone execution
     from config import (
         AppConfig,
         get_config,
     )
+    from scoring import normalize_score
 
 logger = logging.getLogger(__name__)
 
@@ -72,8 +75,10 @@ class Orchestrator:
             "metadata": {},
         }
         outcome = await self._graph.ainvoke(state)
-        response = outcome.get("final_response") or outcome.get("messages", [""])[-1]
-        return OrchestrationResult(response=response or "", metadata=outcome.get("metadata", {}))
+        response = outcome.get("final_response")
+        if not response:
+            raise RuntimeError("Orchestrator finished without a final response.")
+        return OrchestrationResult(response=response, metadata=outcome.get("metadata", {}))
 
 
 def _build_graph():
@@ -118,10 +123,9 @@ async def _researcher_node(state: OrchestratorState) -> OrchestratorState:
         logger.warning("Vector store research failed: %s", exc, exc_info=True)
 
     if vector_findings is None:
-        try:
-            db_findings = await _research_database(user_query)
-        except Exception as exc:
-            logger.warning("Database research failed: %s", exc, exc_info=True)
+        # If this search fails too, let the error reach /api/chat, which shows
+        # a friendly message. "Search broke" must not look like "no products".
+        db_findings = await _research_database(user_query)
 
     research_findings = _format_research_findings(user_query, vector_findings, db_findings)
     evidence_payload = vector_findings if vector_findings is not None else db_findings
@@ -150,6 +154,9 @@ async def _synthesizer_node(state: OrchestratorState) -> OrchestratorState:
         "note price ranges and categories, and mention stock if available. "
         "If nothing looks like a good match, say so. "
         "Keep the tone helpful and concise. Do not mention unavailable or unrelated items.\n"
+        "Every product you mention must be a markdown link in exactly this form: [Product Name](product:ID). "
+        "ID is the value in square brackets at the start of that product's finding line, "
+        "for example [Red T-shirt](product:123). Never invent an ID.\n"
     )
 
     if metadata.get("retry_reason") == "insufficient_evidence":
@@ -214,14 +221,13 @@ async def _call_llm(prompt: str) -> str:
     )
     text = getattr(response, "text", None)
     if not text:
-        raise RuntimeError(f"LLM returned an empty response for prompt: {prompt!r}")
+        raise RuntimeError("LLM returned an empty response.")
     return text
 
 
 async def _research_vector_store(user_query: str):
     from .vector_store import query_vectors_async
-    from .embeddings import get_text_embedding_async, normalize_score
-    from starlette.concurrency import run_in_threadpool
+    from .embeddings import get_text_embedding_async
 
     embedding = await get_text_embedding_async(user_query)
     matches = await query_vectors_async(query_embedding=embedding, top_k=5)
@@ -344,7 +350,7 @@ def _vector_entry_as_text(entry: Dict[str, Any]) -> str:
     score_pct_text = f"{score_pct}%" if isinstance(score_pct, (int, float)) else "unknown"
     return (
         "- [{entry_id}] {name}, category: {category}, price: {price_min} to {price_max}, "
-        "stock: {stock}, match: {match}%, likes: {likes}, style_code: {style_code}"
+        "stock: {stock}, match: {match}, likes: {likes}, style_code: {style_code}"
     ).format(
         entry_id=entry.get("id"),
         name=metadata.get("name", "Unknown"),
@@ -432,7 +438,6 @@ async def warmup_orchestrator() -> None:
 
 
 async def main(argv: Optional[Sequence[str]] = None) -> int:
-    import asyncio
     import argparse
 
     parser = argparse.ArgumentParser(description="Run the MOA orchestrator locally.")
