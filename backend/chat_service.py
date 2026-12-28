@@ -36,7 +36,7 @@ def _singular(word: str) -> str:
     return word
 
 
-def _catalog_text_search(query_text: str, top_k: int = 5) -> List[dict]:
+def _catalog_text_search(query_text: str, top_k: int = 5, raise_errors: bool = False) -> List[dict]:
     """Keyword search over the local catalog.
 
     Used when the optional vector stack (CLIP + Pinecone) is unavailable,
@@ -86,6 +86,8 @@ def _catalog_text_search(query_text: str, top_k: int = 5) -> List[dict]:
                         price_max=product.price_max,
                         in_stock=bool(product.in_stock),
                         image_url=product.image_url or "",
+                        likes=product.likes,
+                        style_code=product.style_code,
                     ),
                     "score": 0.22 + 0.05 * hits,
                 }
@@ -93,6 +95,8 @@ def _catalog_text_search(query_text: str, top_k: int = 5) -> List[dict]:
         return results
     except Exception as e:
         logger.warning(f"Catalog text search failed: {e}")
+        if raise_errors:
+            raise
         return []
     finally:
         db.close()

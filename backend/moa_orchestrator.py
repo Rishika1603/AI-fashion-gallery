@@ -27,6 +27,8 @@ except ImportError:  # pragma: no cover - standalone execution
 
 logger = logging.getLogger(__name__)
 
+MAX_RETRIES = 1  # extra searches allowed for one message
+
 
 class OrchestratorState(TypedDict):
     """Shared graph state passed between nodes."""
@@ -39,6 +41,7 @@ class OrchestratorState(TypedDict):
     evidence_ids: Optional[List[str]]
     final_response: Optional[str]
     metadata: Dict[str, Any]
+    retry_count: int
 
 
 class OrchestrationResult:
@@ -73,6 +76,7 @@ class Orchestrator:
             "evidence_ids": None,
             "final_response": None,
             "metadata": {},
+            "retry_count": 0,
         }
         outcome = await self._graph.ainvoke(state)
         response = outcome.get("final_response")
@@ -84,6 +88,7 @@ class Orchestrator:
 def _build_graph():
     builder = StateGraph(OrchestratorState)
     builder.add_node("researcher", _researcher_node)
+    builder.add_node("prepare_retry", _prepare_retry_node)
     builder.add_node("synthesizer", _synthesizer_node)
 
     builder.set_entry_point("researcher")
@@ -91,25 +96,16 @@ def _build_graph():
         "researcher",
         _after_researcher,
         {
+            "prepare_retry": "prepare_retry",
             "synthesizer": "synthesizer",
-            "synthesizer_complete": "synthesizer",
-            "stub": "synthesizer",
         },
     )
-    builder.add_conditional_edges(
-        "synthesizer",
-        _after_synthesizer,
-        {
-            "researcher": "researcher",
-            END: END,
-            "stub": END,
-        },
-    )
+    builder.add_edge("prepare_retry", "researcher")
+    builder.add_edge("synthesizer", END)
     return builder.compile()
 
 
 async def _researcher_node(state: OrchestratorState) -> OrchestratorState:
-    config = get_config()
     user_query = state["user_query"]
 
     logger.info("Running researcher for user query: %s", user_query)
@@ -117,15 +113,22 @@ async def _researcher_node(state: OrchestratorState) -> OrchestratorState:
     vector_findings = None
     db_findings = None
 
-    try:
-        vector_findings = await _research_vector_store(user_query)
-    except Exception as exc:
-        logger.warning("Vector store research failed: %s", exc, exc_info=True)
+    if state.get("retry_count", 0) > 0:
+        # Second try: keyword search only. Errors reach /api/chat on purpose.
+        db_findings = await _research_keywords(user_query)
+        source = "keyword"
+    else:
+        try:
+            vector_findings = await _research_vector_store(user_query)
+        except Exception as exc:
+            logger.warning("Vector store research failed: %s", exc, exc_info=True)
 
-    if vector_findings is None:
-        # If this search fails too, let the error reach /api/chat, which shows
-        # a friendly message. "Search broke" must not look like "no products".
-        db_findings = await _research_database(user_query)
+        source = "vector_store"
+        if vector_findings is None:
+            # If this search fails too, let the error reach /api/chat, which shows
+            # a friendly message. "Search broke" must not look like "no products".
+            db_findings = await _research_database(user_query)
+            source = "database"
 
     research_findings = _format_research_findings(user_query, vector_findings, db_findings)
     evidence_payload = vector_findings if vector_findings is not None else db_findings
@@ -133,7 +136,18 @@ async def _researcher_node(state: OrchestratorState) -> OrchestratorState:
     return _append_state(state, {
         "research_findings": research_findings,
         "evidence_ids": _extract_evidence_ids(evidence_payload),
+        "metadata": {"research_sources": source},
     })
+
+
+async def _prepare_retry_node(state: OrchestratorState) -> OrchestratorState:
+    retry_count = state.get("retry_count", 0) + 1
+    logger.info("Search found no products, retry %d of %d", retry_count, MAX_RETRIES)
+    return _append_state(state, {
+        "retry_count": retry_count,
+        "metadata": {"retry_reason": "no_results"},
+    })
+
 
 async def _synthesizer_node(state: OrchestratorState) -> OrchestratorState:
     config = get_config()
@@ -159,44 +173,24 @@ async def _synthesizer_node(state: OrchestratorState) -> OrchestratorState:
         "for example [Red T-shirt](product:123). Never invent an ID.\n"
     )
 
-    if metadata.get("retry_reason") == "insufficient_evidence":
-        prompt += "Priority: weaken uncertainty conservatively and either clearly identify the best available match or state plainly that no strong match exists.\n"
+    if metadata.get("retry_reason") == "no_results":
+        prompt += (
+            "Note: these findings come from a broad keyword search, so some may not match what was asked. "
+            "Only recommend products that really fit. Otherwise, state plainly that there is no strong match.\n"
+        )
 
     response = await _call_llm(prompt)
     metadata.setdefault("llm_model", getattr(config.genai, "model_name", "unknown"))
-    metadata.setdefault("research_sources", " vector_store" if state.get("evidence_ids") else "database")
 
     return _append_state(state, {"final_response": response, "metadata": metadata})
 
 def _after_researcher(state: OrchestratorState) -> str:
-    metadata = dict(state.get("metadata", {}))
-    findings = state.get("research_findings")
-    fallback_reason = metadata.get("researcher_fallback_reason")
-
-    if findings:
-        metadata.setdefault("research_sources", "vector_store")
-        metadata.pop("researcher_fallback_reason", None)
-    elif fallback_reason:
-        metadata.setdefault("research_sources", f"database:{fallback_reason}")
-    else:
-        metadata.setdefault("research_sources", "database:empty")
-
-    state["metadata"] = metadata
-
-    if findings:
+    # Read only: LangGraph does not save state changes made while routing.
+    if state.get("evidence_ids"):
         return "synthesizer"
-    return "stub"
-
-def _after_synthesizer(state: OrchestratorState) -> str:
-    metadata = dict(state.get("metadata", {}))
-    retry_reason = metadata.pop("synthesizer_retry_reason", None)
-
-    if retry_reason:
-        metadata["retry_reason"] = retry_reason
-        state["metadata"] = metadata
-        return "researcher"
-
-    return END
+    if state.get("retry_count", 0) < MAX_RETRIES:
+        return "prepare_retry"
+    return "synthesizer"
 
 
 async def _call_llm(prompt: str) -> str:
@@ -289,6 +283,17 @@ async def _research_database(user_query: str):
     from starlette.concurrency import run_in_threadpool
     payload = await run_in_threadpool(_research_database_sync, {"user_query": user_query})
     return payload
+
+async def _research_keywords(user_query: str):
+    from starlette.concurrency import run_in_threadpool
+    from .chat_service import _catalog_text_search
+
+    items = await run_in_threadpool(_catalog_text_search, user_query, raise_errors=True)
+    return {
+        "fallback_reason": None if items else "empty",
+        "results": [_serialize_product(item["product"]) for item in items],
+    }
+
 
 def _serialize_product(product) -> Dict[str, Any]:
     return {
