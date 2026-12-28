@@ -9,7 +9,8 @@ Last updated: 2026-12-28
 |---|---|---|
 | 0 | Read the code | Done |
 | 1 | Connect the LangGraph workflow to `/api/chat` | Code written; real LangGraph test still to do |
-| 2 | Fix the retry step | Not started |
+| 1b | Make product links in chat open (extra step) | Code written; test on the real app still to do |
+| 2 | Fix the retry step | Not started; needs a decision |
 | 3 | Pass chat history | Not started |
 | 4 | Improve the database search fallback | Not started |
 | 5 | Add `langgraph` to `backend/requirements-deploy.txt` | Done together with step 1 |
@@ -40,7 +41,7 @@ Working branch: `feature/langgraph-chat`, with a draft pull request into `featur
 
 ## Decisions still open
 
-- Whether to fix product links (see step 1 findings) as an extra step.
+- Step 2: what should trigger a retry, and what the second try should do differently.
 
 ## Deployment (checked on Render)
 
@@ -67,10 +68,17 @@ Checked with small stand-ins for LangGraph, the database and Gemini: normal repl
 
 Not checked yet: the real LangGraph package, real Gemini replies, the Docker build, and memory use on Render's 512 MB plan.
 
+## Step 1b: what changed
+
+- `backend/main.py`: `GET /api/products/{id}` now reads the product from the database when vector search is off, or when Pinecone does not have that product. Before, it always returned 404 on Render.
+- The product list and the single product now share one helper, `_product_from_row()`.
+- IDs that are not plain numbers return "not found".
+
+Checked with the real catalog data and a stand-in database: all 7,500 products open, and 7 bad IDs return "not found".
+
 ## Findings
 
 ### Step 1: workflow
-- Still open: clicking a product link in chat opens nothing on Render. `GET /api/products/{id}` returns 404 whenever torch or Pinecone is missing. It should read the product from the database instead. This problem was there before step 1.
 - Still open: a database error while saving a chat message returns a 500 error.
 - Still open: every customer message is written to the logs.
 - `_format_research_findings` always returns text, so the "nothing found" reply is never used.
