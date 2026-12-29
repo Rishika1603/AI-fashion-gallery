@@ -28,5 +28,8 @@ requests~=2.32.5
 google-genai>=1.14.0
 pinecone~=8.0.1
 
+# Orchestrator (LangGraph chat workflow)
+langgraph>=0.2.11,<2
+
 # Try-On
 gradio_client~=2.0.3

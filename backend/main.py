@@ -165,12 +165,14 @@ except Exception as e:
 # Chatbot — OPTIONAL / LAZY
 # Imported lazily so missing genai/pinecone/torch don't break startup.
 try:
-    from .chat_service import generate_chat_response
+    from .moa_orchestrator import run_session
     have_chat = True
 except Exception as e:
     have_chat = False
     _chat_error = str(e)
-    logger.warning(f"Chat service disabled: {e}")
+    logger.warning(f"Chat workflow disabled: {e}")
+
+CHAT_ERROR_MESSAGE = "Sorry, I'm having trouble answering right now. Please try again in a moment."
 
 
 def get_image_url(request_url, file_path):
@@ -232,6 +234,36 @@ CATEGORY_MAPPING = {
     "Bottoms": ["Trousers", "Shorts", "Jeans", "Skirt"],
 }
 
+# Turn one SQL product row into the API shape.
+def _product_from_row(request, row) -> ProductSchema:
+    data = {
+        "id": str(row.id),
+        "name": row.name,
+        "style_code": row.style_code or "",
+        "price_min": float(row.price_min or 0),
+        "price_max": float(row.price_max or 0),
+        "image_url": get_image_url(request, row.image_url),
+        "category": row.category or "",
+        "color_swatches": row.color_swatches or [],
+        "social_label": getattr(row, "social_label", None),
+        "likes": int(row.likes or 0),
+    }
+    return ProductSchema(**data)
+
+# Get one product from the SQL database, or raise 404.
+def _get_product_from_db(request, product_id: str) -> ProductSchema:
+    # SQL ids are integers. Reject other text and very long numbers.
+    if not (product_id.isascii() and product_id.isdigit()) or len(product_id) > 9:
+        raise HTTPException(status_code=404, detail="Product not found")
+    db = next(get_db())
+    try:
+        row = db.query(Product).filter(Product.id == int(product_id)).first()
+        if not row:
+            raise HTTPException(status_code=404, detail="Product not found")
+        return _product_from_row(request, row)
+    finally:
+        db.close()
+
 @app.get("/api/products", response_model=PaginatedProducts)
 async def get_products(
     request: Request,
@@ -253,19 +285,7 @@ async def get_products(
             rows = q.offset((page - 1) * limit).limit(limit).all()
             products = []
             for row in rows:
-                data = {
-                    "id": str(row.id),
-                    "name": row.name,
-                    "style_code": row.style_code or "",
-                    "price_min": float(row.price_min or 0),
-                    "price_max": float(row.price_max or 0),
-                    "image_url": get_image_url(request, row.image_url),
-                    "category": row.category or "",
-                    "color_swatches": row.color_swatches or [],
-                    "social_label": getattr(row, "social_label", None),
-                    "likes": int(row.likes or 0),
-                }
-                products.append(ProductSchema(**data))
+                products.append(_product_from_row(request, row))
             total_pages = max((total + limit - 1) // limit, 0)
             return {"products": products, "total": total, "page": page, "pages": total_pages}
         finally:
@@ -328,10 +348,12 @@ async def get_products(
 @app.get("/api/products/{product_id}", response_model=ProductSchema)
 async def get_product_by_id(request: Request, product_id: str):
     if not have_vector_store or not have_embeddings:
-        raise HTTPException(status_code=404, detail="Product not found")
+        # No vector search, so read from SQL.
+        return _get_product_from_db(request, product_id)
     vectors = await fetch_vectors_async([product_id])
     if not vectors or product_id not in vectors:
-        raise HTTPException(status_code=404, detail="Product not found")
+        # Chat database search links to SQL ids, so check SQL too.
+        return _get_product_from_db(request, product_id)
     vec = vectors[product_id]
     md = vec.get("metadata", {}) or {}
     colors = md.get("color_swatches", [])
@@ -456,21 +478,22 @@ from fastapi import Depends
 
 @app.post("/api/chat")
 async def chat_endpoint(request: ChatRequest, db: Session = Depends(get_db)):
-    if not have_chat:
-        raise HTTPException(status_code=503, detail="Chat service unavailable")
     session_id = request.session_id or str(uuid.uuid4())
     user_msg = ChatMessage(session_id=session_id, sender='user', text=request.message)
     db.add(user_msg)
     db.commit()
-    history_msgs = (
-        db.query(ChatMessage)
-        .filter(ChatMessage.session_id == session_id)
-        .order_by(ChatMessage.timestamp.asc())
-        .limit(10)
-        .all()
-    )
-    history = [{"sender": msg.sender, "text": msg.text} for msg in history_msgs]
-    response_text = await generate_chat_response(request.message, history=history)
+    # The apology is not saved, so it never becomes chat history.
+    error_reply = {"response": CHAT_ERROR_MESSAGE, "session_id": session_id}
+    if not have_chat:
+        logger.warning("Chat workflow unavailable: %s", _chat_error)
+        return error_reply
+    try:
+        # History is not passed yet; it will be added in a later step.
+        result = await run_session(request.message, session_id=session_id)
+    except Exception:
+        logger.exception("Chat workflow failed for session %s", session_id)
+        return error_reply
+    response_text = result["response"]
     bot_msg = ChatMessage(session_id=session_id, sender='bot', text=response_text)
     db.add(bot_msg)
     db.commit()
