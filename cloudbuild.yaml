@@ -45,7 +45,7 @@ substitutions:
   _CONCURRENCY: "8"
   # The website allowed to call this backend. Use one address, no commas.
   _ALLOWED_ORIGINS: https://ai-fashion-gallery.onrender.com
-  _PINECONE_INDEX_NAME: fashion-gallery
+  _PINECONE_INDEX_NAME: fashion-gallery-v2
 
 # The ML build is slow, so allow one hour.
 timeout: 3600s

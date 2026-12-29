@@ -70,6 +70,26 @@ def get_image_embedding(image: Union[Image.Image, str]) -> List[float]:
     image_features = image_features / image_features.norm(p=2, dim=-1, keepdim=True)
     return image_features.squeeze().tolist()
 
+def get_image_embeddings(images: list) -> List[List[float]]:
+    """Generates CLIP embeddings for many PIL images at once."""
+    if not images:
+        return []
+    model, processor = get_model_and_processor()
+
+    images = [image.convert("RGB") for image in images]
+    inputs = processor(images=images, return_tensors="pt").to(model.device)
+    with torch.no_grad():
+        outputs = model.get_image_features(**inputs)
+
+    if hasattr(outputs, 'pooler_output'):
+        image_features = outputs.pooler_output
+    else:
+        image_features = outputs
+
+    # Normalize the features
+    image_features = image_features / image_features.norm(p=2, dim=-1, keepdim=True)
+    return image_features.cpu().tolist()
+
 async def get_image_embedding_async(image: Union[Image.Image, str]) -> List[float]:
     return await run_in_threadpool(get_image_embedding, image)
 

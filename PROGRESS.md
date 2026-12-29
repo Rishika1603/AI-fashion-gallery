@@ -15,7 +15,7 @@ Last updated: 2026-12-29
 | 4 | Improve the database search fallback | Not started |
 | 5 | Add `langgraph` to `backend/requirements-deploy.txt` | Done together with step 1 |
 | 8a | Prepare the backend for Cloud Run (photo search) | Code written and audited; not deployed |
-| 8b | Put all products into Pinecone | Not started; need to check what the index holds |
+| 8b | Put all products into Pinecone | Script written and audited; Rishika needs to run it in Colab |
 | 6 | Add tests | Not started |
 | 7 | Add a RAG quality check | Not started |
 
@@ -43,10 +43,12 @@ Working branch: `feature/langgraph-chat`, with a draft pull request into `featur
 - Step 2: retry when the search finds 0 products. The second try is a keyword search. Only 1 retry per message.
 
 - Move the backend to Google Cloud Run, because photo search needs more memory than Render's free 512 MB. The website stays on Render.
+- Run the indexing script in Google Colab.
+- Use a new Pinecone index, `fashion-gallery-v2`. The old index `fashion-gallery` (500 old records) stays as a backup.
 
 ## Decisions still open
 
-- What to do with the Pinecone index `fashion-gallery`, once we know how many products it holds.
+- None right now.
 
 ## Deployment (checked on Render)
 
@@ -74,10 +76,21 @@ Not checked yet: the Docker build, the real AI model, real Pinecone, and Cloud R
 
 **Before going live:**
 
-- Finish step 8b. If the Pinecone index is empty, photo search finds nothing. If it only holds a small sample, chat would only see that sample.
+- Run step 8b in Colab until it shows `Failed: 0`. If the index only holds a few products, photo search and chat would only see those.
 - Set a strong `ADMIN_KEY`. Without it, the admin password is a weak default.
 - Add rate limits to `/api/chat` and the admin login. Neither has one.
 - Photo results will mostly show "100% match", because the score scale was made for text search.
+
+## Step 8b: what changed
+
+- `backend/index_catalog.py`: reads each product from the database, downloads its photo, makes an embedding and saves it in Pinecone. It uses the same ID and price as the database. It can be run again and skips products already added.
+- `backend/embeddings.py`: new `get_image_embeddings()` handles many photos at once.
+- `notebooks/index_products.ipynb`: runs the script in Google Colab.
+- `cloudbuild.yaml`: Cloud Run will use the index `fashion-gallery-v2`.
+
+Tested with the real Pinecone package against a stand-in server: trial run, resume, broken photo and failed upload. Not tested with real Pinecone, real photos or the real AI model.
+
+**Deploy to Cloud Run only after a full run shows `Failed: 0`.**
 
 ## Step 1: what changed
 
