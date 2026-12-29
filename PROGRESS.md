@@ -14,6 +14,8 @@ Last updated: 2026-12-29
 | 3 | Pass chat history | Not started |
 | 4 | Improve the database search fallback | Not started |
 | 5 | Add `langgraph` to `backend/requirements-deploy.txt` | Done together with step 1 |
+| 8a | Prepare the backend for Cloud Run (photo search) | Code written and audited; not deployed |
+| 8b | Put all products into Pinecone | Not started; need to check what the index holds |
 | 6 | Add tests | Not started |
 | 7 | Add a RAG quality check | Not started |
 
@@ -40,9 +42,11 @@ Working branch: `feature/langgraph-chat`, with a draft pull request into `featur
 - Step 5 was done together with step 1.
 - Step 2: retry when the search finds 0 products. The second try is a keyword search. Only 1 retry per message.
 
+- Move the backend to Google Cloud Run, because photo search needs more memory than Render's free 512 MB. The website stays on Render.
+
 ## Decisions still open
 
-- None right now.
+- What to do with the Pinecone index `fashion-gallery`, once we know how many products it holds.
 
 ## Deployment (checked on Render)
 
@@ -53,6 +57,27 @@ Working branch: `feature/langgraph-chat`, with a draft pull request into `featur
 - That branch has everything in `main` plus 3 commits.
 - `backend/Dockerfile` installs `requirements-deploy.txt`.
 - The files for steps 1 to 5 (`moa_orchestrator.py`, `chat_service.py`, `requirements-deploy.txt`, `ChatBot.tsx`) are the same on both branches.
+
+## Step 8a: what changed
+
+Branch: `feature/cloud-run`
+
+- `backend/embeddings.py`: fixed the `import logger` crash. A model that fails to load now gives a clear error.
+- `backend/main.py`: the gallery always reads products from the database. Before, turning on photo search would have switched it to Pinecone.
+- `backend/main.py`: photo search returns 400 for a bad image and 503 when the AI model fails.
+- `backend/Dockerfile`: with `INSTALL_ML=1`, the AI model is saved inside the image.
+- `cloudbuild.yaml`: photo search on, 4 GB memory, at most 1 server to limit cost, fixed the image tag, and keys read from Secret Manager.
+
+Checked with the real FastAPI and database packages: the gallery shows all 7,500 products, and photo search gives the right errors. With the real torch package and a same-size test model, memory peaked at 1.76 GB.
+
+Not checked yet: the Docker build, the real AI model, real Pinecone, and Cloud Run itself.
+
+**Before going live:**
+
+- Finish step 8b. If the Pinecone index is empty, photo search finds nothing. If it only holds a small sample, chat would only see that sample.
+- Set a strong `ADMIN_KEY`. Without it, the admin password is a weak default.
+- Add rate limits to `/api/chat` and the admin login. Neither has one.
+- Photo results will mostly show "100% match", because the score scale was made for text search.
 
 ## Step 1: what changed
 

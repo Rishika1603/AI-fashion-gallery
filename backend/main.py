@@ -126,7 +126,6 @@ try:
         get_image_embedding_async,
         cosine_similarity,
         normalize_score,
-        get_text_embedding_async,
     )
     have_embeddings = True
 except Exception as e:
@@ -135,7 +134,7 @@ except Exception as e:
     logger.warning(f"Embeddings disabled: {e}")
 
 try:
-    from .vector_store import query_vectors_async, fetch_vectors_async, get_index_stats_async
+    from .vector_store import query_vectors_async, fetch_vectors_async
     have_vector_store = True
 except Exception as e:
     have_vector_store = False
@@ -271,78 +270,24 @@ async def get_products(
     limit: int = Query(20, ge=1, le=100),
     category: Optional[str] = None,
 ):
-    if not have_vector_store or not have_embeddings:
-        # fallback: read directly from SQLite
-        db = next(get_db())
-        try:
-            q = db.query(Product)
-            if category:
-                if category in CATEGORY_MAPPING:
-                    q = q.filter(Product.category.in_(CATEGORY_MAPPING[category]))
-                else:
-                    q = q.filter(Product.category == category)
-            total = q.count()
-            rows = q.offset((page - 1) * limit).limit(limit).all()
-            products = []
-            for row in rows:
-                products.append(_product_from_row(request, row))
-            total_pages = max((total + limit - 1) // limit, 0)
-            return {"products": products, "total": total, "page": page, "pages": total_pages}
-        finally:
-            db.close()
-
+    # The SQL catalog is the source of the gallery list.
+    db = next(get_db())
     try:
-        query_embedding = await get_text_embedding_async("stylish fashion clothing")
-    except Exception:
-        return {"products": [], "total": 0, "page": page, "pages": 0}
-
-    filter_query = {}
-    if category:
-        if category in CATEGORY_MAPPING:
-            filter_query = {"category": {"$in": CATEGORY_MAPPING[category]}}
-        else:
-            filter_query = {"category": {"$eq": category}}
-
-    fetch_limit = limit * page
-    matches = await query_vectors_async(
-        query_embedding=query_embedding, top_k=fetch_limit, filter=filter_query if filter_query else None
-    )
-    start_idx = (page - 1) * limit
-    page_matches = matches[start_idx : start_idx + limit]
-    products = []
-    for m in page_matches:
-        md = m.get("metadata", {}) or {}
-        if not md:
-            continue
-        colors = md.get("color_swatches", [])
-        if isinstance(colors, str):
-            try:
-                colors = json.loads(colors)
-            except Exception:
-                colors = []
-        products.append(
-            ProductSchema(
-                id=m["id"],
-                name=md.get("name", "Unknown"),
-                style_code=md.get("style_code", ""),
-                price_min=float(md.get("price_min", 0)),
-                price_max=float(md.get("price_max", 0)),
-                image_url=get_image_url(request, md.get("image_url", "")),
-                category=md.get("category", ""),
-                color_swatches=colors,
-                social_label=md.get("social_label"),
-                likes=int(md.get("likes", 0)),
-            )
-        )
-    try:
-        stats = await get_index_stats_async()
-        total_count = stats.get("total_vector_count", 0) if isinstance(stats, dict) else getattr(stats, "total_vector_count", 0)
-    except Exception:
-        total_count = 0
-    if total_count == 0:
-        total_count = 1000
-    total_pages = (total_count + limit - 1) // limit
-    return {"products": products, "total": total_count, "page": page, "pages": total_pages}
+        q = db.query(Product)
+        if category:
+            if category in CATEGORY_MAPPING:
+                q = q.filter(Product.category.in_(CATEGORY_MAPPING[category]))
+            else:
+                q = q.filter(Product.category == category)
+        total = q.count()
+        rows = q.offset((page - 1) * limit).limit(limit).all()
+        products = []
+        for row in rows:
+            products.append(_product_from_row(request, row))
+        total_pages = max((total + limit - 1) // limit, 0)
+        return {"products": products, "total": total, "page": page, "pages": total_pages}
+    finally:
+        db.close()
 
 
 @app.get("/api/products/{product_id}", response_model=ProductSchema)
@@ -390,15 +335,25 @@ def _safe_upload_path(original_filename: str) -> str:
 async def search_by_photo(request: Request, file: UploadFile = File(...)):
     if not have_embeddings:
         raise HTTPException(status_code=503, detail="Image search unavailable: embeddings feature not installed")
+    if not have_vector_store:
+        raise HTTPException(status_code=503, detail="Image search unavailable: vector store not configured")
     file_path = _safe_upload_path(file.filename)
     contents = await file.read()
     async with aiofiles.open(file_path, "wb") as out_file:
         await out_file.write(contents)
     try:
-        image = Image.open(io.BytesIO(contents))
-        query_embedding = await get_image_embedding_async(image)
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid image file")
+        # A bad file is the user's error.
+        try:
+            image = Image.open(io.BytesIO(contents))
+            image.load()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid image file")
+        # A model failure is our error.
+        try:
+            query_embedding = await get_image_embedding_async(image)
+        except Exception:
+            logger.exception("Image embedding failed")
+            raise HTTPException(status_code=503, detail="Image search is unavailable right now")
     finally:
         try:
             if os.path.exists(file_path):

@@ -6,7 +6,7 @@ from typing import List, Union
 
 from .scoring import cosine_similarity, normalize_score
 
-import logger
+logger = logging.getLogger(__name__)
 
 # Clothes CLIP — 1.74 GB. On Render free tier (512 MB) this fails to import,
 # so have_embeddings = False and the app falls back to keyword search.
@@ -44,6 +44,8 @@ def get_model_and_processor():
             logger.warning(f"Failed to load {_MODEL_NAME}: {e}")
             _model = None
             _processor = None
+            # Stop here, so callers do not use an empty model.
+            raise RuntimeError(f"Could not load {_MODEL_NAME}") from e
     return _model, _processor
 
 from starlette.concurrency import run_in_threadpool
