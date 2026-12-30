@@ -21,6 +21,13 @@ RUN if [ "$INSTALL_ML" = "1" ]; then \
       echo "[build] INSTALL_ML=$INSTALL_ML — skipping torch/transformers"; \
     fi
 
+# Keep the model inside the image, so cold starts do not download it.
+# This is above the source copy, so code changes reuse this layer.
+ENV HF_HOME=/app/hf
+RUN if [ "$INSTALL_ML" = "1" ]; then \
+      python -c "from transformers import CLIPModel, CLIPProcessor; n = 'patrickjohncyh/fashion-clip'; CLIPModel.from_pretrained(n); CLIPProcessor.from_pretrained(n)"; \
+    fi
+
 # Backend source
 COPY backend/ ./backend/
 

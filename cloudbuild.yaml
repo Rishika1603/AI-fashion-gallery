@@ -1,37 +1,54 @@
 # Cloud Run deployment pipeline (Google Cloud).
 #
 # One-off setup:
-#   gcloud auth application-default login
+#   gcloud auth login
 #   gcloud config set project YOUR_PROJECT_ID
-#   gcloud config set region asia-south1
+#   gcloud config set run/region asia-south1
+#   gcloud services enable run.googleapis.com cloudbuild.googleapis.com \
+#       artifactregistry.googleapis.com secretmanager.googleapis.com
 #   gcloud artifacts repositories create ai-fashion-gallery \
 #       --repository-format=docker --location=asia-south1
 #
+# Create the three required secrets in Secret Manager:
+#   printf %s "YOUR_VALUE" | gcloud secrets create GEMINI_API_KEY --data-file=-
+#   ...same for PINECONE_API_KEY and ADMIN_KEY (use a strong admin password).
+#
+# New projects use one default account to build, deploy and run the app.
+# Give it the four roles it needs (PROJECT_NUMBER is on the project's home page):
+#   for ROLE in roles/cloudbuild.builds.builder roles/run.admin \
+#       roles/iam.serviceAccountUser roles/secretmanager.secretAccessor; do
+#     gcloud projects add-iam-policy-binding YOUR_PROJECT_ID \
+#       --member=serviceAccount:PROJECT_NUMBER-compute@developer.gserviceaccount.com \
+#       --role=$ROLE --condition=None
+#   done
+#
 # Deploy:
-#   gcloud builds submit --config cloudbuild.yaml \
-#       --substitutions=_ALLOWED_ORIGINS=https://your-frontend.vercel.app
+#   gcloud builds submit --config cloudbuild.yaml
 #
-# Secrets are read from Secret Manager. Create them once:
-#   gcloud secrets create GEMINI_API_KEY --data-file=-
-#   ...same for PINECONE_API_KEY, PINECONE_INDEX_NAME, FASHN_API_KEY,
-#      CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, CLOUDINARY_API_SECRET
-#
-# Then wire them to the service (or uncomment the --set-secrets flags below).
+# Optional secrets: FASHN_API_KEY, CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY,
+# CLOUDINARY_API_SECRET. To use one, create it the same way and add
+# NAME=NAME:latest to the --set-secrets line below.
 
 substitutions:
   _REGION: asia-south1
   _REPO: ai-fashion-gallery
   _SERVICE: ai-fashion-gallery-backend
-  # 2GiB fits the lean image comfortably. Raise to 4Gi and set
-  # INSTALL_ML=1 to enable "search by photo" (CLIP needs ~1.5GB RSS).
-  _MEMORY: 2Gi
+  # "1" adds torch and the CLIP model for "search by photo".
+  _INSTALL_ML: "1"
+  # CLIP needs ~1.5GB RSS. With INSTALL_ML=0, 2Gi is enough.
+  _MEMORY: 4Gi
   _CPU: "1"
   _MIN_INSTANCES: "0"
-  _MAX_INSTANCES: "10"
+  # One instance only, to limit cost.
+  _MAX_INSTANCES: "1"
   _TIMEOUT: "300s"
-  _CONCURRENCY: "80"
-  # Comma-separated browser origins allowed by the backend CORS policy.
-  _ALLOWED_ORIGINS: https://ai-fashion-gallery-frontend.vercel.app
+  _CONCURRENCY: "8"
+  # The website allowed to call this backend. Use one address, no commas.
+  _ALLOWED_ORIGINS: https://ai-fashion-gallery.onrender.com
+  _PINECONE_INDEX_NAME: fashion-gallery-v2
+
+# The ML build is slow, so allow one hour.
+timeout: 3600s
 
 steps:
   - id: build
@@ -40,8 +57,10 @@ steps:
       - build
       - --file
       - backend/Dockerfile
+      - --build-arg
+      - INSTALL_ML=${_INSTALL_ML}
       - --tag
-      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_SERVICE}:$SHORT_SHA
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_SERVICE}:$BUILD_ID
       - .
     waitFor: ["-"]
 
@@ -49,7 +68,7 @@ steps:
     name: gcr.io/cloud-builders/docker
     args:
       - push
-      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_SERVICE}:$SHORT_SHA
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_SERVICE}:$BUILD_ID
     waitFor: ["build"]
 
   - id: deploy
@@ -59,7 +78,7 @@ steps:
       - run
       - deploy
       - ${_SERVICE}
-      - --image=${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_SERVICE}:$SHORT_SHA
+      - --image=${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_SERVICE}:$BUILD_ID
       - --region=${_REGION}
       - --platform=managed
       - --port=8000
@@ -70,12 +89,12 @@ steps:
       - --timeout=${_TIMEOUT}
       - --concurrency=${_CONCURRENCY}
       - --allow-unauthenticated
-      - --set-env-vars=PYTHONUNBUFFERED=1,ALLOWED_ORIGINS=${_ALLOWED_ORIGINS}
-      # - --set-secrets=GEMINI_API_KEY=GEMINI_API_KEY:latest,PINECONE_API_KEY=PINECONE_API_KEY:latest,PINECONE_INDEX_NAME=PINECONE_INDEX_NAME:latest,FASHN_API_KEY=FASHN_API_KEY:latest,CLOUDINARY_CLOUD_NAME=CLOUDINARY_CLOUD_NAME:latest,CLOUDINARY_API_KEY=CLOUDINARY_API_KEY:latest,CLOUDINARY_API_SECRET=CLOUDINARY_API_SECRET:latest
+      - --set-env-vars=PYTHONUNBUFFERED=1,ALLOWED_ORIGINS=${_ALLOWED_ORIGINS},PINECONE_INDEX_NAME=${_PINECONE_INDEX_NAME}
+      - --set-secrets=GEMINI_API_KEY=GEMINI_API_KEY:latest,PINECONE_API_KEY=PINECONE_API_KEY:latest,ADMIN_KEY=ADMIN_KEY:latest
     waitFor: ["push"]
 
 options:
   logging: CLOUD_LOGGING_ONLY
 
 images:
-  - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_SERVICE}:$SHORT_SHA
+  - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_SERVICE}:$BUILD_ID

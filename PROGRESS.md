@@ -14,6 +14,8 @@ Last updated: 2026-12-29
 | 3 | Pass chat history | Not started |
 | 4 | Improve the database search fallback | Not started |
 | 5 | Add `langgraph` to `backend/requirements-deploy.txt` | Done together with step 1 |
+| 8a | Prepare the backend for Cloud Run (photo search) | Code written and audited; not deployed |
+| 8b | Put all products into Pinecone | Script written and audited; Rishika needs to run it in Colab |
 | 6 | Add tests | Not started |
 | 7 | Add a RAG quality check | Not started |
 
@@ -40,6 +42,10 @@ Working branch: `feature/langgraph-chat`, with a draft pull request into `featur
 - Step 5 was done together with step 1.
 - Step 2: retry when the search finds 0 products. The second try is a keyword search. Only 1 retry per message.
 
+- Move the backend to Google Cloud Run, because photo search needs more memory than Render's free 512 MB. The website stays on Render.
+- Run the indexing script in Google Colab.
+- Use a new Pinecone index, `fashion-gallery-v2`. The old index `fashion-gallery` (500 old records) stays as a backup.
+
 ## Decisions still open
 
 - None right now.
@@ -53,6 +59,38 @@ Working branch: `feature/langgraph-chat`, with a draft pull request into `featur
 - That branch has everything in `main` plus 3 commits.
 - `backend/Dockerfile` installs `requirements-deploy.txt`.
 - The files for steps 1 to 5 (`moa_orchestrator.py`, `chat_service.py`, `requirements-deploy.txt`, `ChatBot.tsx`) are the same on both branches.
+
+## Step 8a: what changed
+
+Branch: `feature/cloud-run`
+
+- `backend/embeddings.py`: fixed the `import logger` crash. A model that fails to load now gives a clear error.
+- `backend/main.py`: the gallery always reads products from the database. Before, turning on photo search would have switched it to Pinecone.
+- `backend/main.py`: photo search returns 400 for a bad image and 503 when the AI model fails.
+- `backend/Dockerfile`: with `INSTALL_ML=1`, the AI model is saved inside the image.
+- `cloudbuild.yaml`: photo search on, 4 GB memory, at most 1 server to limit cost, fixed the image tag, and keys read from Secret Manager.
+
+Checked with the real FastAPI and database packages: the gallery shows all 7,500 products, and photo search gives the right errors. With the real torch package and a same-size test model, memory peaked at 1.76 GB.
+
+Not checked yet: the Docker build, the real AI model, real Pinecone, and Cloud Run itself.
+
+**Before going live:**
+
+- Run step 8b in Colab until it shows `Failed: 0`. If the index only holds a few products, photo search and chat would only see those.
+- Set a strong `ADMIN_KEY`. Without it, the admin password is a weak default.
+- Add rate limits to `/api/chat` and the admin login. Neither has one.
+- Photo results will mostly show "100% match", because the score scale was made for text search.
+
+## Step 8b: what changed
+
+- `backend/index_catalog.py`: reads each product from the database, downloads its photo, makes an embedding and saves it in Pinecone. It uses the same ID and price as the database. It can be run again and skips products already added.
+- `backend/embeddings.py`: new `get_image_embeddings()` handles many photos at once.
+- `notebooks/index_products.ipynb`: runs the script in Google Colab.
+- `cloudbuild.yaml`: Cloud Run will use the index `fashion-gallery-v2`.
+
+Tested with the real Pinecone package against a stand-in server: trial run, resume, broken photo and failed upload. Not tested with real Pinecone, real photos or the real AI model.
+
+**Deploy to Cloud Run only after a full run shows `Failed: 0`.**
 
 ## Step 1: what changed
 

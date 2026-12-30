@@ -6,7 +6,7 @@ from typing import List, Union
 
 from .scoring import cosine_similarity, normalize_score
 
-import logger
+logger = logging.getLogger(__name__)
 
 # Clothes CLIP — 1.74 GB. On Render free tier (512 MB) this fails to import,
 # so have_embeddings = False and the app falls back to keyword search.
@@ -44,6 +44,8 @@ def get_model_and_processor():
             logger.warning(f"Failed to load {_MODEL_NAME}: {e}")
             _model = None
             _processor = None
+            # Stop here, so callers do not use an empty model.
+            raise RuntimeError(f"Could not load {_MODEL_NAME}") from e
     return _model, _processor
 
 from starlette.concurrency import run_in_threadpool
@@ -67,6 +69,26 @@ def get_image_embedding(image: Union[Image.Image, str]) -> List[float]:
     # Normalize the features
     image_features = image_features / image_features.norm(p=2, dim=-1, keepdim=True)
     return image_features.squeeze().tolist()
+
+def get_image_embeddings(images: list) -> List[List[float]]:
+    """Generates CLIP embeddings for many PIL images at once."""
+    if not images:
+        return []
+    model, processor = get_model_and_processor()
+
+    images = [image.convert("RGB") for image in images]
+    inputs = processor(images=images, return_tensors="pt").to(model.device)
+    with torch.no_grad():
+        outputs = model.get_image_features(**inputs)
+
+    if hasattr(outputs, 'pooler_output'):
+        image_features = outputs.pooler_output
+    else:
+        image_features = outputs
+
+    # Normalize the features
+    image_features = image_features / image_features.norm(p=2, dim=-1, keepdim=True)
+    return image_features.cpu().tolist()
 
 async def get_image_embedding_async(image: Union[Image.Image, str]) -> List[float]:
     return await run_in_threadpool(get_image_embedding, image)
